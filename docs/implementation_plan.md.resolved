@@ -1,0 +1,500 @@
+# Expense Splitter App — Implementation Plan
+
+> **Philosophy:** Design for 10k–100k users. Separate concerns cleanly. Keep the domain logic (splitting, debt simplification) framework-agnostic so it can be unit-tested in isolation.
+
+---
+
+## Step 1 — System Architecture
+
+### High-Level Diagram
+
+```
+┌─────────────────────────────────────────────┐
+│              Flutter Client                 │
+│  (Riverpod state  +  Socket.IO dart client) │
+└───────────┬──────────────────┬──────────────┘
+            │ HTTPS REST       │ WSS (Socket.IO)
+            ▼                  ▼
+┌───────────────────────────────────────────┐
+│        Node.js  +  Express  (API)         │
+│  ┌──────────┐  ┌──────────┐  ┌─────────┐ │
+│  │  Auth    │  │ Expense  │  │ Room    │ │
+│  │  Router  │  │ Router   │  │ Router  │ │
+│  └──────────┘  └──────────┘  └─────────┘ │
+│  ┌────────────────────────────────────┐   │
+│  │     Socket.IO Server (rooms ns)    │   │
+│  └────────────────────────────────────┘   │
+│  ┌────────────────────────────────────┐   │
+│  │   Domain Services (pure JS)        │   │
+│  │   SplitEngine  DebtSimplifier      │   │
+│  │   BalanceCalculator  Analytics     │   │
+│  └────────────────────────────────────┘   │
+└───────────────────┬───────────────────────┘
+                    │ Prisma ORM
+                    ▼
+┌───────────────────────────────────────────┐
+│          PostgreSQL  (primary DB)          │
+│   + Redis (session cache / pub-sub)        │
+└───────────────────────────────────────────┘
+```
+
+### Why These Choices?
+
+| Choice | Reasoning |
+|---|---|
+| **PostgreSQL** | ACID transactions critical for financial data; JSONB for flexible split metadata |
+| **Prisma ORM** | Type-safe queries, migrations, great DX |
+| **Redis** | Socket.IO adapter for horizontal scaling; cache balance calculations |
+| **GetX** | Best for startup-speed Flutter: state management + DI + routing in one package, minimal boilerplate |
+| **Socket.IO** | Rooms abstraction maps 1-to-1 to expense rooms; fallback transports |
+| **JWT + Refresh Tokens** | Stateless auth scales horizontally |
+
+---
+
+## Step 2 — Database Schema
+
+### Entity Relationship Summary
+
+```
+User ──< RoomMember >── Room
+Room ──< Expense ──< ExpenseSplit
+Expense ──< Category (enum)
+Room ──< Settlement
+```
+
+### Prisma Schema
+
+```prisma
+// schema.prisma
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  avatarUrl    String?
+  passwordHash String
+  createdAt    DateTime     @default(now())
+
+  rooms        RoomMember[]
+  paidExpenses Expense[]    @relation("PaidBy")
+  splits       ExpenseSplit[]
+}
+
+model Room {
+  id          String       @id @default(cuid())
+  name        String
+  description String?
+  code        String       @unique @default(cuid()) // 6-char join code
+  inviteToken String       @unique @default(uuid())
+  isTrip      Boolean      @default(false)
+  createdBy   String
+  createdAt   DateTime     @default(now())
+
+  members     RoomMember[]
+  expenses    Expense[]
+  settlements Settlement[]
+}
+
+model RoomMember {
+  id       String   @id @default(cuid())
+  roomId   String
+  userId   String
+  role     Role     @default(MEMBER)
+  joinedAt DateTime @default(now())
+
+  room     Room     @relation(fields: [roomId], references: [id])
+  user     User     @relation(fields: [userId], references: [id])
+
+  @@unique([roomId, userId])
+  @@index([roomId])
+}
+
+enum Role { ADMIN MEMBER }
+
+model Expense {
+  id          String        @id @default(cuid())
+  roomId      String
+  name        String
+  description String?
+  category    Category      @default(OTHERS)
+  amount      Decimal       @db.Decimal(12,2)
+  paidById    String
+  splitType   SplitType     @default(EQUAL)
+  timestamp   DateTime      @default(now())
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  room        Room          @relation(fields: [roomId], references: [id])
+  paidBy      User          @relation("PaidBy", fields: [paidById], references: [id])
+  splits      ExpenseSplit[]
+
+  @@index([roomId])
+  @@index([roomId, category])
+}
+
+enum Category { FOOD TRAVEL STAY ACTIVITIES SHOPPING OTHERS }
+enum SplitType { EQUAL CUSTOM PERCENTAGE }
+
+model ExpenseSplit {
+  id         String   @id @default(cuid())
+  expenseId  String
+  userId     String
+  amount     Decimal  @db.Decimal(12,2)
+  percentage Decimal? @db.Decimal(5,2)
+
+  expense    Expense  @relation(fields: [expenseId], references: [id])
+  user       User     @relation(fields: [userId], references: [id])
+
+  @@unique([expenseId, userId])
+}
+
+model Settlement {
+  id         String    @id @default(cuid())
+  roomId     String
+  fromUserId String
+  toUserId   String
+  amount     Decimal   @db.Decimal(12,2)
+  settledAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  room       Room      @relation(fields: [roomId], references: [id])
+}
+```
+
+---
+
+## Step 3 — API Endpoints
+
+### Auth
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/auth/register` | Register user |
+| POST | `/api/auth/login` | Login, return JWT + refresh |
+| POST | `/api/auth/refresh` | Refresh access token |
+| POST | `/api/auth/logout` | Invalidate refresh token |
+
+### Rooms
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/rooms` | Create room |
+| GET | `/api/rooms` | My rooms |
+| GET | `/api/rooms/:id` | Room detail |
+| POST | `/api/rooms/join` | Join via code { code } |
+| GET | `/api/rooms/join/:token` | Join via invite link |
+| GET | `/api/rooms/:id/members` | Members list |
+| DELETE | `/api/rooms/:id/members/:userId` | Remove member |
+
+### Expenses
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/rooms/:id/expenses` | Add expense |
+| GET | `/api/rooms/:id/expenses` | List expenses (paginated) |
+| GET | `/api/rooms/:id/expenses/:expId` | Single expense detail |
+| PUT | `/api/rooms/:id/expenses/:expId` | Edit expense |
+| DELETE | `/api/rooms/:id/expenses/:expId` | Delete expense |
+
+### Balances & Settlements
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/rooms/:id/balances` | Per-member net balances |
+| GET | `/api/rooms/:id/settlements` | Simplified debt list |
+| POST | `/api/rooms/:id/settlements/:sId/settle` | Mark as settled |
+
+### Analytics
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/rooms/:id/analytics` | Trip dashboard data |
+| GET | `/api/rooms/:id/analytics/daily` | Daily spending trend |
+
+### Export
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/rooms/:id/export/pdf` | Download PDF report |
+
+---
+
+## Step 4 — WebSocket Events (Socket.IO)
+
+### Namespace: `/rooms`
+
+#### Client → Server
+| Event | Payload | Description |
+|---|---|---|
+| `join_room` | `{ roomId, token }` | Authenticate & join Socket.IO room |
+| `leave_room` | `{ roomId }` | Leave room |
+| `ping` | — | Heartbeat |
+
+#### Server → Client
+| Event | Payload | Description |
+|---|---|---|
+| `room:member_joined` | `{ user }` | New member joined |
+| `room:member_left` | `{ userId }` | Member left / disconnected |
+| `room:online_members` | `{ userIds[] }` | Current online list on join |
+| `expense:added` | `{ expense }` | New expense broadcast |
+| `expense:updated` | `{ expense }` | Expense edited |
+| `expense:deleted` | `{ expenseId }` | Expense removed |
+| `balance:updated` | `{ balances, settlements }` | Recalculated balances |
+| `settlement:marked` | `{ settlementId }` | Payment settled |
+| `error` | `{ code, message }` | Server-side error |
+
+### Scaling Strategy
+- Use `@socket.io/redis-adapter` so multiple Node.js instances share the same room state via Redis pub-sub.
+
+---
+
+## Step 5 — Flutter Folder Structure
+
+```
+lib/
+├── main.dart
+├── app.dart                        # GetMaterialApp, GetPages routes
+│
+├── core/
+│   ├── constants/                  # API URLs, colors, text styles
+│   ├── errors/                     # Failure types, AppException
+│   ├── network/                    # Dio client, interceptors, JWT refresh
+│   ├── socket/                     # SocketService (Get.put singleton)
+│   └── utils/                      # formatCurrency, dateHelpers
+│
+├── features/
+│   ├── auth/
+│   │   ├── data/                   # AuthRemoteDataSource, AuthRepository
+│   │   ├── domain/                 # User entity
+│   │   └── presentation/
+│   │       ├── controllers/        # AuthController extends GetxController
+│   │       ├── bindings/           # AuthBinding
+│   │       └── screens/            # LoginScreen, RegisterScreen
+│   │
+│   ├── rooms/
+│   │   ├── data/
+│   │   ├── domain/
+│   │   └── presentation/
+│   │       ├── controllers/        # RoomController extends GetxController
+│   │       ├── bindings/           # RoomBinding
+│   │       └── screens/            # HomeScreen, RoomDetailScreen, CreateRoomScreen
+│   │
+│   ├── expenses/
+│   │   ├── data/
+│   │   ├── domain/                 # SplitCalculator (pure Dart)
+│   │   └── presentation/
+│   │       ├── controllers/        # ExpenseController extends GetxController
+│   │       ├── bindings/           # ExpenseBinding
+│   │       └── screens/            # AddExpenseScreen, ExpenseDetailScreen
+│   │
+│   ├── balances/
+│   │   └── presentation/
+│   │       ├── controllers/        # BalanceController
+│   │       └── screens/            # BalanceScreen, SettlementScreen
+│   │
+│   └── analytics/
+│       └── presentation/
+│           ├── controllers/        # AnalyticsController
+│           └── screens/            # TripAnalyticsScreen (fl_chart)
+│
+└── shared/
+    ├── widgets/                    # AppBar, AvatarStack, CategoryChip
+    └── models/                     # Generated (json_serializable / freezed)
+```
+
+**State Management: GetX**
+- `GetxController` with `.obs` reactive variables for all feature state
+- `Bindings` for lazy dependency injection per route
+- `GetMaterialApp` + `GetPages` for type-safe navigation (no BuildContext needed)
+- `Get.put` / `Get.find` for singleton services (SocketService, ApiClient)
+
+---
+
+## Step 6 — Expense Splitting Algorithm
+
+### Equal Split
+```
+splitAmount = totalAmount / participants.length
+each participant owes splitAmount
+```
+
+### Custom Split
+Validation: `sum(customAmounts) == totalAmount`
+Each participant owes their assigned custom amount.
+
+> **Note:** Percentage split is out of MVP scope.
+
+---
+
+## Step 7 — Debt Simplification Algorithm
+
+### Problem
+After N expenses, each member has a **net balance**:
+- `net[i] = totalPaid[i] − totalOwed[i]`
+- Positive net → others owe this person
+- Negative net → this person owes others
+
+### Algorithm (Greedy Min-Cash-Flow)
+
+```
+1. Compute net[] for all members
+2. Separate into creditors (net > 0) and debtors (net < 0)
+3. Use two max-heaps (by absolute value)
+4. At each step:
+   a. Take largest creditor C and largest debtor D
+   b. Transfer = min(|C.balance|, |D.balance|)
+   c. Record: D owes C `transfer` amount
+   d. Reduce both balances
+   e. Remove settled parties; re-insert if balance remains
+5. Repeat until all settled
+```
+
+**Complexity:** O(n log n) — optimal for realistic group sizes (n ≤ 100).
+
+**Example:**
+```
+Net balances: A = +500, B = +100, C = -300, D = -300
+
+Step 1: A(+500) vs C(-300) → C pays A ₹300. A=+200, C=0 ✓
+Step 2: A(+200) vs D(-300) → D pays A ₹200. A=0 ✓, D=-100
+Step 3: B(+100) vs D(-100) → D pays B ₹100. All settled ✓
+
+Result: 3 transactions instead of potentially 6.
+```
+
+---
+
+## Step 8 — Trip Analytics
+
+### Backend Response: `GET /api/rooms/:id/analytics`
+```json
+{
+  "totalCost": 12500,
+  "perPersonCost": 3125,
+  "memberCount": 4,
+  "topPayer": { "userId": "...", "name": "Alice", "totalPaid": 5000 },
+  "categoryBreakdown": {
+    "FOOD": 3200, "TRAVEL": 4500, "STAY": 3800, "OTHERS": 1000
+  },
+  "perPersonContribution": [
+    { "userId": "...", "name": "Alice", "paid": 5000, "owes": 3125 }
+  ],
+  "dailyTrend": [
+    { "date": "2025-01-10", "total": 2000 },
+    { "date": "2025-01-11", "total": 5500 }
+  ]
+}
+```
+
+### Flutter Charts (`fl_chart` package)
+| Chart | Type | Data |
+|---|---|---|
+| Category breakdown | `PieChart` | categoryBreakdown |
+| Per-person contribution | `BarChart` | perPersonContribution |
+| Daily spending trend | `LineChart` | dailyTrend |
+
+---
+
+## Step 9 — Flutter UI Screens (Phase Plan)
+
+| Screen | Key Widgets |
+|---|---|
+| `LoginScreen` | Email/password form, Google OAuth button |
+| `RegisterScreen` | Name, email, password |
+| `HomeScreen` | Room cards list, FAB to create room |
+| `CreateRoomScreen` | Name, description, isTrip toggle |
+| `RoomDetailScreen` | Member avatar stack (online dot), expense list, bottom nav |
+| `AddExpenseScreen` | Category picker, amount, split type switcher, participant selector |
+| `BalanceScreen` | Net balance cards, settlement list with "Mark Settled" |
+| `TripAnalyticsScreen` | Pie + Bar + Line charts via `fl_chart` |
+| `TransactionHistoryScreen` | Paginated expense list with filter by category |
+| `ExportScreen` | Preview + Download PDF button |
+
+---
+
+## Step 10 — PDF Invoice Generation
+
+### Backend: `puppeteer` (server-side Chrome rendering)
+
+**Flow:**
+1. `GET /api/rooms/:id/export/pdf` → auth check
+2. Build HTML template (Handlebars or template literal) with:
+   - Room name, members, all expenses, split detail, settlements
+3. `puppeteer.launch()` → `page.setContent(html)` → `page.pdf({ format: 'A4' })`
+4. Stream buffer back as `application/pdf`
+
+**Fallback:** `pdf-lib` (pure JS, no Chrome) for simpler invoices.
+
+### Flutter: `flutter_pdfview` or direct browser open
+- Call the export endpoint with auth header
+- Save to device with `path_provider` + `open_file`
+
+---
+
+## Proposed Changes
+
+### Backend — New Project
+
+#### [NEW] `n:/Dev/Portfolio Apps/Expense/backend/`
+- `package.json` — Express, Prisma, Socket.IO, Redis, JWT, Puppeteer, Zod (**JavaScript**)
+- `prisma/schema.prisma` — Full schema above
+- `src/index.js` — Entry point
+- `src/routes/` — auth, rooms, expenses, balances, analytics, export
+- `src/services/` — SplitEngine, DebtSimplifier, BalanceCalculator, AnalyticsService
+- `src/socket/` — Socket.IO server, room handlers
+- `src/middleware/` — auth, error handler, rate limiter
+- `src/lib/` — Prisma client, Redis client
+
+### Flutter — New Project
+
+#### [NEW] `n:/Dev/Portfolio Apps/Expense/mobile/`
+- Standard Flutter project structure as defined in Step 5
+- Key packages: `get`, `socket_io_client`, `dio`, `fl_chart`, `freezed`, `json_serializable`, `flutter_pdfview`
+
+---
+
+## Verification Plan
+
+### Automated Tests
+
+#### Backend (Jest)
+```powershell
+cd "n:\Dev\Portfolio Apps\Expense\backend"
+npm test
+```
+Tests to write:
+- `SplitEngine.calculate()` — equal, custom, percentage
+- `DebtSimplifier.simplify()` — multiple creditor/debtor scenarios
+- `BalanceCalculator.compute()` — net balance accuracy
+- Auth middleware — valid/expired JWT
+
+#### API Integration (Supertest)
+```powershell
+npm run test:integration
+```
+- POST /api/auth/register + login
+- POST /api/rooms + join via code
+- POST /api/rooms/:id/expenses
+- GET /api/rooms/:id/balances
+- GET /api/rooms/:id/settlements
+
+#### Socket.IO Smoke Test
+```powershell
+npm run test:socket
+```
+- Connect two test clients
+- Client A joins room → verify Client B receives `room:member_joined`
+- Client A adds expense → verify Client B receives `expense:added` + `balance:updated`
+
+### Flutter
+```powershell
+cd "n:\Dev\Portfolio Apps\Expense\mobile"
+flutter test
+```
+- Unit test `SplitCalculator` (Dart mirror of server algorithm)
+- Unit test `ExpenseController` with mock repository (GetX test helpers)
+- Widget test `AddExpenseScreen` split switcher
+
+### Manual End-to-End
+1. Start backend: `npm run dev` (port 3000)
+2. Run Flutter: `flutter run` (connect to `localhost:3000`)
+3. Register two users on two devices/emulators
+4. User A creates room → share code → User B joins
+5. Verify User B appears in member list on User A's screen in real time
+6. Add expense with equal split → verify balances update on both screens
+7. View Trip Analytics → verify charts render
+8. Download PDF → verify content matches expenses

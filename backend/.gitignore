@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Environment — contains DB credentials and JWT secrets, never commit
+.env
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db

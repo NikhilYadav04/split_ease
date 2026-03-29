@@ -1,0 +1,120 @@
+// This is your Prisma schema file
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  avatarUrl    String?
+  passwordHash String
+  createdAt    DateTime @default(now())
+
+  rooms        RoomMember[]
+  paidExpenses Expense[]      @relation("PaidBy")
+  splits       ExpenseSplit[]
+}
+
+model Room {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  code        String   @unique
+  inviteToken String   @unique @default(uuid())
+  isTrip      Boolean  @default(false)
+  createdBy   String
+  createdAt   DateTime @default(now())
+
+  members     RoomMember[]
+  expenses    Expense[]
+  settlements Settlement[]
+}
+
+model RoomMember {
+  id       String   @id @default(cuid())
+  roomId   String
+  userId   String
+  role     Role     @default(MEMBER)
+  joinedAt DateTime @default(now())
+
+  room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, userId])
+  @@index([roomId])
+}
+
+enum Role {
+  ADMIN
+  MEMBER
+}
+
+model Expense {
+  id          String    @id @default(cuid())
+  roomId      String
+  name        String
+  description String?
+  category    Category  @default(OTHERS)
+  amount      Decimal   @db.Decimal(12, 2)
+  paidById    String
+  splitType   SplitType @default(EQUAL)
+  timestamp   DateTime  @default(now())
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  room   Room           @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  paidBy User           @relation("PaidBy", fields: [paidById], references: [id])
+  splits ExpenseSplit[]
+
+  @@index([roomId])
+  @@index([roomId, category])
+}
+
+enum Category {
+  FOOD
+  TRAVEL
+  STAY
+  ACTIVITIES
+  SHOPPING
+  OTHERS
+}
+
+enum SplitType {
+  EQUAL
+  CUSTOM
+}
+
+model ExpenseSplit {
+  id        String  @id @default(cuid())
+  expenseId String
+  userId    String
+  amount    Decimal @db.Decimal(12, 2)
+
+  expense Expense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([expenseId, userId])
+  @@index([expenseId])
+}
+
+model Settlement {
+  id         String    @id @default(cuid())
+  roomId     String
+  fromUserId String
+  toUserId   String
+  amount     Decimal   @db.Decimal(12, 2)
+  settledAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId])
+}
