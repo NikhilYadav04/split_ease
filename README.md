@@ -15,6 +15,32 @@
 
 ---
 
+## 📸 App Screenshots
+
+<div align="center">
+
+<table>
+  <tr>
+    <td><img src="https://github.com/user-attachments/assets/84e831e0-38f9-49c2-af49-5547cbc19327" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/dc824116-8ec8-478c-8430-a74f2a9f52b0" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/3ff40815-5274-4dfc-aaba-f212963c96a8" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/9169b698-5d8b-475f-af59-6230c0b65ae5" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/6f562422-40d6-4216-8eed-30ce5e4c3fc3" width="160"/></td>
+  </tr>
+  <tr>
+    <td><img src="https://github.com/user-attachments/assets/0e333981-1933-4a83-9ae9-59db5b973b6b" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/15c46f44-f4b2-4982-b54a-217a11b4acd9" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/a00eab9d-a414-4c1a-8d5f-fe6ee6960a7b" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/5eebff13-c602-47b4-a1bb-50a48b5b0b88" width="160"/></td>
+    <td><img src="https://github.com/user-attachments/assets/ccef2c19-1cc0-4f50-bc32-88e51344a118" width="160"/></td>
+  </tr>
+</table>
+
+
+</div>
+
+---
+
 ## 📖 Overview
 
 **SplitEase** is a full-stack mobile application for splitting shared expenses with real-time collaboration. Whether you're on a group trip, sharing a flat, or just splitting dinner — SplitEase tracks who paid, calculates who owes what, simplifies settlements using a debt-minimization algorithm, and exports a professional PDF report when the trip is done.
